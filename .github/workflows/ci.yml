@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to test (for example v1.1.2)
+        required: true
+        default: master
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: PHP 8.5 / MariaDB 10.11 / rollback-on-timeout ${{ matrix.rollback_on_timeout }} / ${{ matrix.dependencies }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        dependencies: [locked, lowest]
+        rollback_on_timeout: ['OFF', 'ON']
+    env:
+      TF_SQL_TEST_HOST: 127.0.0.1
+      TF_SQL_TEST_PORT: '3307'
+      TF_SQL_TEST_DATABASE: tf_sql_test_ci
+      TF_SQL_TEST_USER: tf_ci
+      TF_SQL_TEST_PASSWORD: tf-ci-only
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+
+      - name: Record the tested commit
+        run: |
+          echo "commit $(git rev-parse HEAD)"
+          echo "tree   $(git rev-parse 'HEAD^{tree}')"
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mysqli, pdo_mysql
+          coverage: none
+          tools: composer:v2
+
+      - name: Install MariaDB 10.11
+        timeout-minutes: 8
+        run: |
+          sudo systemctl stop mysql || true
+          sudo apt-get remove --purge -y -q 'mysql-server*' 'mysql-client*' mysql-common || true
+          sudo rm -rf /etc/mysql /var/lib/mysql
+          APT="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          sudo apt-get $APT update -q
+          sudo apt-get $APT install -y -q mariadb-server mariadb-client
+          sudo systemctl stop mariadb || true
+          sudo systemctl disable mariadb || true
+          mariadbd --version
+
+      - name: Start the disposable MariaDB instance
+        run: |
+          DATADIR="$RUNNER_TEMP/tf-sql-test-data"
+          RUN_DIR="$RUNNER_TEMP/mariadb"
+          mkdir -p "$DATADIR" "$RUN_DIR"
+          echo "MARIADB_SOCKET=$RUN_DIR/mariadb.sock" >> "$GITHUB_ENV"
+          mariadb-install-db --no-defaults --datadir="$DATADIR" \
+            --auth-root-authentication-method=normal --skip-test-db > "$RUN_DIR/install.log"
+          mariadbd --no-defaults --datadir="$DATADIR" --port="$TF_SQL_TEST_PORT" \
+            --bind-address=127.0.0.1 --socket="$RUN_DIR/mariadb.sock" \
+            --pid-file="$RUN_DIR/mariadb.pid" --log-error="$RUN_DIR/error.log" \
+            --innodb-rollback-on-timeout=${{ matrix.rollback_on_timeout }} \
+            --innodb-buffer-pool-size=128M &
+          for attempt in $(seq 1 30); do
+            mariadb-admin --socket="$RUN_DIR/mariadb.sock" -uroot ping >/dev/null 2>&1 && break
+            sleep 1
+          done
+          mariadb --socket="$RUN_DIR/mariadb.sock" -uroot -e "
+            CREATE USER '$TF_SQL_TEST_USER'@'127.0.0.1' IDENTIFIED BY '$TF_SQL_TEST_PASSWORD';
+            GRANT ALL PRIVILEGES ON *.* TO '$TF_SQL_TEST_USER'@'127.0.0.1';
+            CREATE DATABASE $TF_SQL_TEST_DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+          mariadb -h127.0.0.1 -P"$TF_SQL_TEST_PORT" -u"$TF_SQL_TEST_USER" -p"$TF_SQL_TEST_PASSWORD" -N -e \
+            "SELECT VERSION(), @@innodb_rollback_on_timeout, @@tx_isolation"
+
+      - run: composer validate --strict --no-check-publish
+
+      - name: Install locked dependencies
+        if: matrix.dependencies == 'locked'
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Resolve lowest-stable dependencies
+        if: matrix.dependencies == 'lowest'
+        run: composer update --no-interaction --no-progress --prefer-dist --prefer-lowest --prefer-stable
+
+      - name: Show resolved dependencies
+        run: composer show
+
+      - run: composer check-platform-reqs
+
+      - name: Lint
+        run: find src tests -name '*.php' -print0 | xargs -0 -n1 php -l
+
+      - name: Test suite (unit and both drivers)
+        run: php vendor/bin/phpunit
+
+      - name: Server-ended group, repeated
+        run: |
+          php vendor/bin/phpunit --group server-ended
+          php vendor/bin/phpunit --group server-ended
+
+      - run: composer audit
+
+      - name: Stop the disposable instance
+        if: always()
+        run: |
+          mariadb-admin --socket="$MARIADB_SOCKET" -uroot shutdown || true
+          echo "--- server log (tail)"
+          tail -n 40 "$RUNNER_TEMP/mariadb/error.log" || true
