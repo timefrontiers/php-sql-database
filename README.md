@@ -218,6 +218,16 @@ release, or rollback — marks **every** open scope rollback-only, not just the
 current one, because no remaining scope can be proven safe to commit. A failed
 nested `SAVEPOINT` will therefore also cause a clean parent scope to roll back.
 
+On MySQL and MariaDB, some failures end the whole server transaction, including
+every savepoint: a deadlock (1213), a lock wait timeout (1205) with
+`innodb_rollback_on_timeout` ON, and connection loss. The package then marks the
+whole stack as server-ended. Statements return `false` without being sent, and
+the scopes unwind without savepoint SQL. A nested `transaction()` throws
+`TransactionRollbackException` with the original driver code, and the
+connection is reusable at depth 0. After connection loss, the handle is
+discarded and `checkConnection()` returns `false`. See `UPGRADING.md`,
+"Transactions the server ends".
+
 Calling `execute()` lets the package observe failures and affected rows. If a
 caller obtains a native statement from `prepare()` and executes that native
 object directly, the package cannot observe a later native execution failure.
@@ -310,7 +320,14 @@ composer test
 ```
 
 Focused suites are also available through `composer test-nested`,
-`composer test-rollback-only`, and `composer test-concurrency`.
+`composer test-rollback-only`, `composer test-concurrency`, and
+`composer test-server-ended`.
+
+The server-ended integration tests need the `PROCESS` privilege (to read
+`information_schema.INNODB_TRX` and `PROCESSLIST`) and the right to
+`KILL CONNECTION` the suite's own connection. Run the suite once against a
+server with `innodb_rollback_on_timeout` OFF and once with it ON to cover both
+1205 behaviours. The option can only be set at server startup.
 
 ## License
 

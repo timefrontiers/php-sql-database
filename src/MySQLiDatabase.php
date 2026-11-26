@@ -62,6 +62,9 @@ class MySQLiDatabase implements TransactionalConnectionInterface
    */
   public function openConnection(): bool
   {
+    if ($this->_rejectServerEndedOperation('openConnection')) {
+      return false;
+    }
     if ($this->_connection !== null) {
       $this->closeConnection();
     }
@@ -122,12 +125,15 @@ class MySQLiDatabase implements TransactionalConnectionInterface
    */
   public function closeConnection(): void
   {
+    $this->_closeManagedTransaction();
+    $this->_discardTransactionConnection();
+  }
+
+  protected function _discardTransactionConnection(): void
+  {
     if ($this->_connection === null) {
-      $this->_resetTransactionState();
       return;
     }
-
-    $this->_closeManagedTransaction();
 
     try {
       $this->_connection->close();
@@ -140,7 +146,6 @@ class MySQLiDatabase implements TransactionalConnectionInterface
     } finally {
       $this->_connection = null;
       $this->_affected_rows = 0;
-      $this->_resetTransactionState();
     }
   }
 
@@ -149,7 +154,7 @@ class MySQLiDatabase implements TransactionalConnectionInterface
    */
   public function checkConnection(): bool
   {
-    return $this->_connection instanceof \mysqli;
+    return $this->_connection instanceof \mysqli && !$this->_managedConnectionWasLost();
   }
 
   /**
@@ -204,6 +209,9 @@ class MySQLiDatabase implements TransactionalConnectionInterface
    */
   public function query(string $sql): \mysqli_result|bool
   {
+    if ($this->_rejectServerEndedOperation('query')) {
+      return false;
+    }
     $this->_last_query = $sql;
     $this->_affected_rows = 0;
     $this->_clearLastDriverFailure();
@@ -242,6 +250,9 @@ class MySQLiDatabase implements TransactionalConnectionInterface
    */
   public function multiQuery(string $sql): bool
   {
+    if ($this->_rejectServerEndedOperation('multiQuery')) {
+      return false;
+    }
     $this->_last_query = $sql;
     $this->_affected_rows = 0;
     $this->_clearLastDriverFailure();
@@ -281,6 +292,9 @@ class MySQLiDatabase implements TransactionalConnectionInterface
    */
   public function confirmQuery($result): bool
   {
+    if ($this->_rejectServerEndedOperation('confirmQuery')) {
+      return false;
+    }
     if (!$result) {
       $this->_captureMySQLiFailure('query', 'Database query failed.');
       $this->_markTransactionStatementFailure();
@@ -303,6 +317,9 @@ class MySQLiDatabase implements TransactionalConnectionInterface
    */
   public function prepare(string $sql): \mysqli_stmt|false
   {
+    if ($this->_rejectServerEndedOperation('prepare')) {
+      return false;
+    }
     $this->_last_query = $sql;
     $this->_affected_rows = 0;
     $this->_clearLastDriverFailure();
@@ -443,11 +460,17 @@ class MySQLiDatabase implements TransactionalConnectionInterface
 
   public function useResult()
   {
+    if ($this->_rejectServerEndedOperation('useResult')) {
+      return false;
+    }
     return $this->_connection->use_result();
   }
 
   public function nextResult()
   {
+    if ($this->_rejectServerEndedOperation('nextResult')) {
+      return false;
+    }
     return $this->_connection->next_result();
   }
 
@@ -507,6 +530,9 @@ class MySQLiDatabase implements TransactionalConnectionInterface
    */
   public function changeDB(string $db_name): bool
   {
+    if ($this->_rejectServerEndedOperation('changeDB')) {
+      return false;
+    }
     $this->_affected_rows = 0;
     $this->_clearLastDriverFailure();
 
@@ -670,6 +696,36 @@ class MySQLiDatabase implements TransactionalConnectionInterface
       'rollBack',
       'Failed to roll back to the transaction savepoint.'
     );
+  }
+
+  protected function _mysqlTransactionScalar(string $sql): int|string|bool|null
+  {
+    try {
+      $result = $this->_connection?->query($sql);
+      if (!$result instanceof \mysqli_result) {
+        return null;
+      }
+
+      $row = $result->fetch_row();
+      $result->free();
+      return $row[0] ?? null;
+    } catch (\Throwable) {
+      return null;
+    }
+  }
+
+  protected function _nativeAbandonEndedTransaction(): bool
+  {
+    if (!$this->_connection instanceof \mysqli) {
+      return false;
+    }
+
+    try {
+      // A plain ROLLBACK is a no-op outside a transaction and confirms the handle still works.
+      return $this->_connection->rollback();
+    } catch (\Throwable) {
+      return false;
+    }
   }
 
   protected function _nativeTransactionState(): ?bool

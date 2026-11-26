@@ -37,6 +37,39 @@ Re-read "Nested scopes and failed statements" below. The `1.1.0` documentation
 understated how far rollback-only propagates, and code written against it may
 have assumed a failed nested scope was recoverable.
 
+## Upgrading from 1.1.1 to 1.1.2
+
+No public API changes. On MySQL and MariaDB, `1.1.2` changes what happens when
+the server ends a transaction on its own: an InnoDB deadlock victim (1213), a
+lock wait timeout (1205) with `innodb_rollback_on_timeout` ON, or a lost or
+killed connection. See "Transactions the server ends" below.
+
+What callers can observe:
+
+- A nested `transaction()` whose transaction the server ended now throws
+  `TransactionRollbackException` carrying the original driver code. The
+  enclosing `transaction()` calls rethrow it after unwinding, and depth returns
+  to 0. In `1.1.1`, the outer call raised `TransactionException` ("callback
+  changed the scope") and left the depth above 0.
+- Inside that stack, statement methods return `false` without sending SQL
+  until the scopes unwind. If you call `beginTransaction()`/`commit()` by hand,
+  call `commit()` or `rollBack()` once per open scope. Each call unwinds one
+  scope without savepoint SQL.
+- After connection loss inside a scope, `checkConnection()` returns `false`
+  and the handle is discarded. Call `openConnection()` before reusing the
+  object.
+- A failed savepoint operation now triggers a server-state check. On MySQL,
+  which has no `@@in_transaction`, the check can return unknown. The
+  connection is then closed instead of left in an unverified state.
+
+Top-level scopes keep the `1.1.1` contract, so a consumer that only uses
+top-level `transaction()` calls, as `linktude/php-link` does, sees the same
+exceptions as before.
+
+The unit test
+`TransactionStateTest::testParentFailureSurvivesSuccessfulChildScope` modelled
+1213 as a statement error that leaves the transaction open. It now uses 1062.
+
 ## Preserved APIs
 
 The following remain available with their existing signatures and general
@@ -138,6 +171,42 @@ Use the package's `execute()` method when rollback-only observation is needed.
 Execution performed directly on a native statement returned by `prepare()` is
 outside the package and cannot update managed state.
 
+### Transactions the server ends (MySQL and MariaDB, 1.1.2)
+
+Some failures end the whole server transaction, including every savepoint:
+
+- 1213 (deadlock);
+- 1205 (lock wait timeout) when `innodb_rollback_on_timeout` is ON;
+- connection loss (2006, 2013, 2055, SQLSTATE `08xxx`, 1053, 1927, 4031).
+
+For these, the package marks the whole managed stack as server-ended, not just
+the current scope. From then on:
+
+- statement methods return `false` without sending SQL;
+- `inTransaction()` returns `false`, while `transactionDepth()` still counts
+  the scopes that have not unwound;
+- `commit()` and `rollBack()` pop one scope each without savepoint SQL, and
+  `commit()` fails as rollback-only;
+- removing the last scope sends one plain `ROLLBACK` to clear the driver's
+  transaction flag, or discards the handle after connection loss;
+- `lastErrorCode()` and `lastSqlState()` keep the original failure.
+
+The callback API does the unwinding for you. A nested scope throws
+`TransactionRollbackException`. A clean top-level scope rethrows the callback's
+exception, or throws a rollback-only `TransactionException` if the callback
+returned, as in `1.1.1`.
+
+When a savepoint operation fails for any other reason, the package asks the
+server whether the session is still in a transaction before deciding. If the
+server cannot answer, the connection is closed and the failure is raised. A
+known rollback (`TransactionRollbackException`, or `TransactionException` with
+code 1213) is safe to retry as a whole operation. An uncertain commit
+(`TransactionCommitException`) is not.
+
+Other errors are not detected as ending the transaction, for example DDL
+running an implicit commit inside a managed scope. Keep such statements out of
+transactions.
+
 ## Affected rows
 
 PDO `affectedRows()` no longer always returns zero. Both drivers now retain the
@@ -195,7 +264,11 @@ The old constructor is retained.
   back to the outer transaction.
 - MySQLi has no portable native transaction-state inspector, so its
   `inTransaction()` result is managed state. PDO state is checked against
-  `PDO::inTransaction()`.
+  `PDO::inTransaction()`. Neither is treated as proof of an open server
+  transaction after a server-ended failure. pdo_mysql keeps reporting `true`
+  after the error packet that ended the transaction.
+- Server-ended transaction handling is MySQL/MariaDB-specific. PostgreSQL and
+  SQLite behave as in `1.1.1`.
 - Native statements executed outside the package and raw transaction-control
   SQL can bypass managed-state observation.
 - DDL and implicit-commit statements must not run in managed business

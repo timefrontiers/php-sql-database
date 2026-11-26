@@ -62,6 +62,9 @@ class PDODatabase implements TransactionalConnectionInterface
 
   public function openConnection(): bool
   {
+    if ($this->_rejectServerEndedOperation('openConnection')) {
+      return false;
+    }
     if ($this->_pdo !== null) {
       $this->closeConnection();
     }
@@ -93,20 +96,19 @@ class PDODatabase implements TransactionalConnectionInterface
 
   public function closeConnection(): void
   {
-    if ($this->_pdo === null) {
-      $this->_resetTransactionState();
-      return;
-    }
-
     $this->_closeManagedTransaction();
+    $this->_discardTransactionConnection();
+  }
+
+  protected function _discardTransactionConnection(): void
+  {
     $this->_pdo = null;
     $this->_affected_rows = 0;
-    $this->_resetTransactionState();
   }
 
   public function checkConnection(): bool
   {
-    return $this->_pdo !== null;
+    return $this->_pdo !== null && !$this->_managedConnectionWasLost();
   }
 
   public function connected(): bool
@@ -146,6 +148,9 @@ class PDODatabase implements TransactionalConnectionInterface
 
   public function multiQuery(string $sql): bool
   {
+    if ($this->_rejectServerEndedOperation('multiQuery')) {
+      return false;
+    }
     $this->_last_query = $sql;
     $this->_affected_rows = 0;
     $this->_clearLastDriverFailure();
@@ -156,6 +161,9 @@ class PDODatabase implements TransactionalConnectionInterface
 
   public function confirmQuery($result): bool
   {
+    if ($this->_rejectServerEndedOperation('confirmQuery')) {
+      return false;
+    }
     if ($result === false) {
       if ($this->lastErrorCode() === null && $this->_pdo !== null) {
         $this->_capturePDOFailure('query', 'Database query failed.');
@@ -174,6 +182,9 @@ class PDODatabase implements TransactionalConnectionInterface
 
   public function prepare(string $sql): \PDOStatement|false
   {
+    if ($this->_rejectServerEndedOperation('prepare')) {
+      return false;
+    }
     $this->_last_query = $sql;
     $this->_affected_rows = 0;
     $this->_clearLastDriverFailure();
@@ -203,6 +214,9 @@ class PDODatabase implements TransactionalConnectionInterface
 
   public function execute(string $sql, array $params = []): \PDOStatement|bool
   {
+    if ($this->_rejectServerEndedOperation('execute')) {
+      return false;
+    }
     $this->_last_query = $sql;
     $this->_last_params = $params;
     $this->_affected_rows = 0;
@@ -312,6 +326,9 @@ class PDODatabase implements TransactionalConnectionInterface
 
   public function changeDB(string $db_name): bool
   {
+    if ($this->_rejectServerEndedOperation('changeDB')) {
+      return false;
+    }
     $this->_affected_rows = 0;
     $this->_clearLastDriverFailure();
 
@@ -480,6 +497,43 @@ class PDODatabase implements TransactionalConnectionInterface
       'rollBack',
       'Failed to roll back to the transaction savepoint.'
     );
+  }
+
+  protected function _usesMysqlTransactions(): bool
+  {
+    return $this->_driver === 'mysql';
+  }
+
+  protected function _mysqlTransactionScalar(string $sql): int|string|bool|null
+  {
+    try {
+      $statement = $this->_pdo?->query($sql);
+      if (!$statement instanceof \PDOStatement) {
+        return null;
+      }
+
+      $value = $statement->fetchColumn();
+      $statement->closeCursor();
+      return $value === false ? null : $value;
+    } catch (\PDOException) {
+      return null;
+    }
+  }
+
+  protected function _nativeAbandonEndedTransaction(): bool
+  {
+    if ($this->_pdo === null) {
+      return false;
+    }
+
+    try {
+      // pdo_mysql derives inTransaction() from the last OK packet. An error packet, such as
+      // the 1213 that ended the transaction, leaves it reporting an open transaction, and
+      // PDO::beginTransaction() would then refuse to start the next one.
+      return !$this->_pdo->inTransaction() || $this->_pdo->rollBack();
+    } catch (\PDOException) {
+      return false;
+    }
   }
 
   protected function _nativeTransactionState(): ?bool

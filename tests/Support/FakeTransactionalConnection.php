@@ -16,13 +16,24 @@ final class FakeTransactionalConnection implements TransactionalConnectionInterf
 
   /** @var array<string, int> */
   private array $failures = [];
+  /** @var array<string, array{int|string, string}> */
+  private array $failureIdentity = [];
   private bool $connectionAvailable = true;
   private ?bool $nativeState = false;
   private array $errors = [];
+  /** @var int|string|null|false false derives @@in_transaction from the native state */
+  private int|string|null|false $serverInTransaction = false;
+  private int|string|null $rollbackOnTimeout = '0';
+  private bool $abandonFails = false;
 
-  public function failNext(string $operation, int $count = 1): void
-  {
+  public function failNext(
+    string $operation,
+    int $count = 1,
+    int|string $driverCode = 9999,
+    string $sqlState = 'HY000'
+  ): void {
     $this->failures[$operation] = $count;
+    $this->failureIdentity[$operation] = [$driverCode, $sqlState];
   }
 
   public function failStatement(
@@ -37,6 +48,53 @@ final class FakeTransactionalConnection implements TransactionalConnectionInterf
   public function succeedStatement(): void
   {
     $this->_clearLastDriverFailure();
+  }
+
+  /** Model InnoDB ending the whole native transaction while reporting a statement error. */
+  public function serverEndsTransaction(
+    int|string|null $driverCode = 1213,
+    ?string $sqlState = '40001'
+  ): void {
+    $this->nativeState = false;
+    $this->failStatement($driverCode, $sqlState);
+  }
+
+  /** Model a statement API call: refused in a server-ended stack, otherwise sent. */
+  public function statement(): bool
+  {
+    if ($this->_rejectServerEndedOperation('execute')) {
+      return false;
+    }
+    $this->operations[] = 'statement';
+    $this->_clearLastDriverFailure();
+    return true;
+  }
+
+  /** Model the server ending the transaction out of band, with no error reported. */
+  public function endServerTransactionSilently(): void
+  {
+    $this->nativeState = false;
+  }
+
+  /** Override the server's @@in_transaction answer; null models an unknown state. */
+  public function forceServerInTransaction(int|string|null $value): void
+  {
+    $this->serverInTransaction = $value;
+  }
+
+  public function setRollbackOnTimeout(int|string|null $value): void
+  {
+    $this->rollbackOnTimeout = $value;
+  }
+
+  public function failAbandon(): void
+  {
+    $this->abandonFails = true;
+  }
+
+  public function connectionAvailable(): bool
+  {
+    return $this->connectionAvailable;
   }
 
   public function disconnect(): void
@@ -108,6 +166,35 @@ final class FakeTransactionalConnection implements TransactionalConnectionInterf
     return $this->connectionAvailable ? $this->nativeState : false;
   }
 
+  protected function _mysqlTransactionScalar(string $sql): int|string|bool|null
+  {
+    $this->operations[] = "probe:{$sql}";
+    if (!$this->connectionAvailable) {
+      return null;
+    }
+
+    return match ($sql) {
+      'SELECT @@in_transaction' => $this->serverInTransaction === false
+        ? ($this->nativeState ? '1' : '0')
+        : $this->serverInTransaction,
+      'SELECT @@GLOBAL.innodb_rollback_on_timeout' => $this->rollbackOnTimeout,
+      default => null,
+    };
+  }
+
+  protected function _discardTransactionConnection(): void
+  {
+    $this->operations[] = 'discard';
+    $this->connectionAvailable = false;
+    $this->nativeState = false;
+  }
+
+  protected function _nativeAbandonEndedTransaction(): bool
+  {
+    $this->operations[] = 'abandon';
+    return $this->connectionAvailable && !$this->abandonFails;
+  }
+
   protected function _addError(
     string $context,
     int $code,
@@ -135,7 +222,8 @@ final class FakeTransactionalConnection implements TransactionalConnectionInterf
     }
 
     --$this->failures[$failureKey];
-    $this->_setLastDriverFailure(9999, 'HY000');
+    [$driverCode, $sqlState] = $this->failureIdentity[$failureKey] ?? [9999, 'HY000'];
+    $this->_setLastDriverFailure($driverCode, $sqlState);
     return false;
   }
 }

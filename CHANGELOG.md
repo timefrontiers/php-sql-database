@@ -2,6 +2,97 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.1.2] - 2026-11-26
+
+A behaviour fix for MySQL and MariaDB transactions that the server ends on its
+own. No public API, method signature, exception class, or
+`TransactionalConnectionInterface` change.
+
+### Fixed
+
+- **Nested scopes after a server-side rollback.** InnoDB rolls back the whole
+  transaction, including every savepoint, when it picks a deadlock victim
+  (1213). In `1.1.1` only the innermost scope was marked rollback-only. The
+  nested `transaction()` then failed on `ROLLBACK TO SAVEPOINT` (1305), the
+  outer `transaction()` raised "callback changed the scope" without unwinding,
+  and the connection kept a managed depth above 0 while the server was in
+  autocommit. Later "transactional" statements committed one by one, and a
+  later `commit()` failed after the writes had already persisted.
+
+  The managed stack is now marked **server-ended** when a statement fails with
+  a code that ends the server transaction:
+  - 1213 (deadlock);
+  - 1205 (lock wait timeout) when `@@GLOBAL.innodb_rollback_on_timeout` is ON;
+  - connection loss: 2006, 2013, 2055, SQLSTATE class `08`, and the server
+    codes 1053 (shutdown), 1927 (MariaDB connection killed), and 4031 (MySQL
+    idle disconnect).
+
+  The first failure's driver code and SQLSTATE are kept on the stack.
+- **No statement runs inside a server-ended stack.** Until the stack unwinds,
+  `execute()`, `query()`, `fetchAll()`, `fetchOne()`, `prepare()`,
+  `multiQuery()`, `confirmQuery()`, `changeDB()`, `openConnection()`,
+  `beginTransaction()`, and the MySQLi `useResult()`/`nextResult()` helpers
+  return `false` without sending SQL. `lastErrorCode()` and `lastSqlState()`
+  report the original failure.
+- **Unwinding sends no savepoint SQL.** `commit()` and `rollBack()` on a
+  server-ended scope pop it without `ROLLBACK TO SAVEPOINT` or
+  `RELEASE SAVEPOINT`. `commit()` fails as rollback-only. When the last scope
+  goes, the driver sends one plain `ROLLBACK`, which cannot change data
+  outside a transaction. PDO needs it because pdo_mysql keeps reporting
+  `inTransaction()` after the error packet that ended the transaction, so
+  `PDO::beginTransaction()` would refuse the next transaction. If that
+  `ROLLBACK` fails, the handle is discarded.
+- **`transaction()` unwinds instead of raising "changed the scope".** A nested
+  `transaction()` whose transaction the server ended unwinds its scope and
+  throws `TransactionRollbackException` with the original driver code (for
+  example 1213 or 1305), wrapping the callback's exception. Each enclosing
+  `transaction()` unwinds its own scope and rethrows it, so the stack reaches
+  depth 0 and the connection is reusable.
+- **Unclassified savepoint failures check the server.** When
+  `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT`, or `SAVEPOINT` fails for a
+  reason that was not classified, the driver asks the server whether the
+  session is still in a transaction: `@@in_transaction` on MariaDB, or an
+  `information_schema.INNODB_TRX` row for `CONNECTION_ID()` on MySQL.
+  - Outside a transaction: the stack is server-ended and unwinds as above.
+  - Inside a transaction, with the savepoint missing (1305): the whole native
+    transaction is rolled back, because nothing else can undo the child's
+    writes, and the stack is server-ended.
+  - Unknown: the connection is closed, managed state is reset, and the
+    failure is raised explicitly. The library does not guess.
+- **Lost connections are not reused.** After connection loss inside a scope,
+  the stack unwinds to depth 0, `checkConnection()` returns `false`, and the
+  handle is discarded. Call `openConnection()` to continue.
+- Closing a connection whose transaction the server already ended no longer
+  sends a `ROLLBACK` or records a close error.
+
+### Unchanged
+
+- A clean top-level scope keeps the `1.1.1` contract. When the server ended the
+  transaction, `transaction()` rethrows the callback's own exception, or throws
+  a rollback-only `TransactionException` with the driver code if the callback
+  returned. Top-level connection loss raises `TransactionRollbackException`, as
+  the failed rollback did in `1.1.1`.
+- Lock wait timeouts with `innodb_rollback_on_timeout` OFF, duplicate keys
+  (1062), and other statement errors still mark only the current scope
+  rollback-only while the server transaction continues.
+- An ambiguous commit still raises `TransactionCommitException`, distinct from
+  a definite rollback.
+- PostgreSQL, SQLite, and other non-MySQL PDO drivers behave as in `1.1.1`.
+
+### Tests
+
+- Rewritten: `TransactionStateTest::testParentFailureSurvivesSuccessfulChildScope`
+  modelled 1213 as a statement error that leaves the server transaction open,
+  which InnoDB never does. It now uses 1062 for the same rollback-only rule.
+  The server-ended 1213 behaviour has its own tests.
+- New unit tests (`server-ended` group) cover each row of the behaviour table.
+- New integration tests for every driver and facade combination run a real
+  InnoDB deadlock with the victim at top level and inside a nested savepoint.
+  They also cover a savepoint released out of band, a transaction ended out of
+  band, `KILL CONNECTION` inside a nested scope, a nested 1205 under either
+  `innodb_rollback_on_timeout` setting, and a nested 1062. Run them with
+  `composer test-server-ended`.
+
 ## [1.1.1] - 2026-08-12
 
 Documentation corrections and one additive contract change, following a review

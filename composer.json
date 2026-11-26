@@ -49,6 +49,7 @@
     "test-pdo": "@php vendor/bin/phpunit --testsuite PDO",
     "test-nested": "@php vendor/bin/phpunit --group nested",
     "test-rollback-only": "@php vendor/bin/phpunit --group rollback-only",
-    "test-concurrency": "@php vendor/bin/phpunit --group concurrency"
+    "test-concurrency": "@php vendor/bin/phpunit --group concurrency",
+    "test-server-ended": "@php vendor/bin/phpunit --group server-ended"
   }
 }
